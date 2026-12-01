@@ -7,7 +7,7 @@ import { applyCosts, attachSlice } from "./jobs";
 import { rankSpools, spoolStatus } from "./spools";
 import { status } from "./status";
 import { energyCost, validateZones } from "./tariff";
-import { readSliceInfo, stripExt } from "./threeMf";
+import { readSliceInfo, stripExt, type SliceInfo } from "./threeMf";
 
 interface Deps { boot: Bootstrap; db: Db; getCfg: () => Settings; setCfg: (s: Settings) => void }
 
@@ -110,21 +110,11 @@ export function startServer({ boot, db, getCfg, setCfg }: Deps) {
     const info = readSliceInfo(q.body);
     fs.mkdirSync(boot.slicedFilesDir, { recursive: true });
     fs.writeFileSync(path.join(boot.slicedFilesDir, name), q.body); // дальше его найдёт трекер по имени
-    const spools = db.spools(), now = Date.now();
+    const now = Date.now();
     res.json({
       name: stripExt(name), predictionSec: info.predictionSec, low: cfg.lowStockG, safety: cfg.safetyPercent, currency: cfg.tariff.currency,
       electricity: info.predictionSec ? energyCost(now, now + info.predictionSec * 1000, cfg.power.avgWatts, cfg.tariff.zones).cost : null,
-      slots: info.filaments.map((f) => {
-        const same = rankSpools(f, spools);
-        const list = same.length ? same : spools.filter((s) => !s.archived);
-        return {
-          slot: f.id, type: f.type, color: f.color, needG: f.usedG,
-          candidates: list.map((s) => ({
-            id: s.id, remaining: s.remaining_g,
-            label: `${s.brand} ${s.type} ${s.color}`.trim() + (same.length ? "" : " (другой тип!)"),
-          })),
-        };
-      }),
+      slots: slotsOf(info, true),
     });
   });
   // --- заказы из Telegram-бота: калькулятор только проксирует его локальный API ---
@@ -147,6 +137,67 @@ export function startServer({ boot, db, getCfg, setCfg }: Deps) {
     };
   app.get("/api/orders", viaBot("GET", () => "/orders"));
   app.post("/api/orders/:id/status", viaBot("POST", (q) => `/orders/${Number(q.params.id)}/status`, (q) => ({ status: q.body?.status })));
+
+  // --- предварительный расчёт: файлы разбираем без сохранения, считаем на сервере (тариф и настройки здесь) ---
+  const slotsOf = (info: SliceInfo, fallbackAll: boolean) => {
+    const spools = db.spools();
+    return info.filaments.map((f) => {
+      const same = rankSpools(f, spools);
+      const list = same.length || !fallbackAll ? same : spools.filter((s) => !s.archived);
+      return {
+        slot: f.id, type: f.type, color: f.color, needG: f.usedG,
+        candidates: list.map((s) => ({
+          id: s.id, remaining: s.remaining_g,
+          label: `${s.brand} ${s.type} ${s.color}`.trim() + (same.length ? "" : " (другой тип!)"),
+        })),
+      };
+    });
+  };
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const local = (ms: number) => { // время по часам сервера: в этом поясе заданы тарифные зоны
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  app.get("/api/estimate/now", (_q, res) => {
+    const d = new Date();
+    d.setSeconds(0, 0);
+    d.setMinutes(d.getMinutes() < 30 ? 30 : 60); // ближайшие полчаса
+    res.json({ next: local(d.getTime()), tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  });
+  app.post("/api/estimate/file", express.raw({ type: () => true, limit: "100mb" }), (q, res) => {
+    const name = path.basename(decodeURIComponent(String(q.headers["x-filename"] ?? "")));
+    if (!/\.3mf$/i.test(name) || !Buffer.isBuffer(q.body) || !q.body.length) return res.status(400).json({ error: `«${name}»: нужен файл .gcode.3mf` });
+    const info = readSliceInfo(q.body);
+    res.json({ name: stripExt(name), predictionSec: info.predictionSec, slots: slotsOf(info, false) });
+  });
+  app.post("/api/estimate/calc", (q, res) => {
+    const cfg = getCfg(), b = q.body ?? {}, files = Array.isArray(b.files) ? b.files : [];
+    const start = new Date(String(b.start)).getTime(); // "2026-12-02T22:30" без пояса = время сервера
+    if (!Number.isFinite(start) || !files.length) return res.status(400).json({ error: "Нужны время старта и хотя бы один файл" });
+    const spools = db.spools(), lines: unknown[] = [], noTime: string[] = [];
+    let sec = 0, grams = 0, filament = 0;
+    for (const f of files) {
+      const qty = Math.min(999, Math.max(1, Math.floor(Number(f.qty) || 1)));
+      if (!Number(f.predictionSec)) noTime.push(String(f.name));
+      sec += (Number(f.predictionSec) || 0) * qty;
+      for (const s of f.slots ?? []) {
+        const sp = spools.find((x) => x.id === Number(s.spoolId));
+        const perKg = sp ? (sp.price / sp.weight_g) * 1000 : cfg.fallbackPricePerKg;
+        const g = (Number(s.needG) || 0) * qty, cost = (g * perKg) / 1000;
+        grams += g; filament += cost;
+        lines.push({ file: String(f.name), qty, slot: s.slot, grams: g, perKg, cost,
+          spool: sp ? `${sp.brand} ${sp.type} ${sp.color}`.trim() : "нет в наличии, цена по умолчанию" });
+      }
+    }
+    const watts = cfg.power.avgWatts, e = energyCost(start, start + sec * 1000, watts, cfg.tariff.zones);
+    const amort = (cfg.amortPerHour * sec) / 3600, cost = filament + e.cost + amort;
+    const markup = (cost * cfg.markupPercent) / 100 + cfg.markupFixed;
+    res.json({
+      currency: cfg.tariff.currency, totalSec: sec, end: local(start + sec * 1000), grams, filament, lines, noTime,
+      electricity: { kwh: e.kwh, cost: e.cost, byZone: e.byZone, watts }, amortPerHour: cfg.amortPerHour, amort, cost,
+      markup: { percent: cfg.markupPercent, fixed: cfg.markupFixed, amount: markup }, total: cost + markup,
+    });
+  });
 
   app.post("/api/plans", (q, res) => {
     if (!q.body?.name || !q.body?.spools) return res.status(400).json({ error: "Нужны name и spools" });

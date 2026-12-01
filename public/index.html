@@ -46,6 +46,7 @@ h2{font-size:16px;margin:0 0 10px}
     <button data-t="orders" onclick="go('orders')">Заказы</button>
     <button data-t="spools" onclick="go('spools')">Катушки</button>
     <button data-t="preflight" onclick="go('preflight')">Проверка перед печатью</button>
+    <button data-t="estimate" onclick="go('estimate')">Предварительный расчёт</button>
     <button data-t="jobs" onclick="go('jobs')">История</button>
     <button data-t="settings" onclick="go('settings')">Настройки</button>
     <button data-t="health" onclick="go('health')">Состояние</button>
@@ -74,7 +75,7 @@ async function api(path, o = {}) {
 }
 
 const STATUS = { ok: ["в наличии", "ok"], low: ["мало", "low"], empty: ["закончилась", "bad"] };
-const tabs = { orders, spools, preflight, jobs, settings, health };
+const tabs = { orders, spools, preflight, estimate, jobs, settings, health };
 function go(t) {
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.t === t));
   A(tabs[t]);
@@ -253,6 +254,69 @@ async function order(id) {
 async function setSpool(id, slot, v) {
   await api("/jobs/" + id, { method: "PUT", json: { spools: { [slot]: v ? Number(v) : null } } });
   jobs();
+}
+
+/* ---------- Предварительный расчёт ---------- */
+const EST = { files: [], date: "", time: "", tz: "" };
+const hm = s => { const m = Math.round(s / 60); return Math.floor(m / 60) + " ч " + (m % 60) + " мин"; };
+const HALF = Array.from({ length: 48 }, (_, i) => String(Math.floor(i / 2)).padStart(2, "0") + ":" + (i % 2 ? "30" : "00"));
+async function estimate() {
+  if (!EST.date) { const n = await api("/estimate/now"); [EST.date, EST.time] = n.next.split("T"); EST.tz = n.tz; }
+  $("main").innerHTML = `<div id=estfiles></div><div id=estres></div>`;
+  drawEst();
+  await calcEst();
+}
+function drawEst() {
+  const total = EST.files.reduce((s, f) => s + (f.predictionSec || 0) * f.qty, 0);
+  $("#estfiles").innerHTML = `<div class=card><h2>Файлы для печати</h2>
+    <p><input type=file multiple accept=".3mf" onchange="A(()=>addEst(this.files))"> <small>Нарезанные файлы (.gcode.3mf). Можно выбрать сразу несколько. Файлы не сохраняются.</small></p>
+    ${EST.files.length ? `<table><tr><th>Файл<th>Копий<th>Катушки по слотам<th></tr>
+    ${EST.files.map((f, i) => `<tr>
+      <td>${esc(f.name)}<br><small>${f.predictionSec ? hm(f.predictionSec) + " за копию" : "<span class=low>расчётного времени в файле нет</span>"}</small>
+      <td><input type=number min=1 max=999 value=${f.qty} style="width:70px" onchange="A(()=>estQty(${i},this.value))">
+      <td>${f.slots.map((s, j) => `<div><span class=sw style="background:${esc(s.color)}"></span>${s.slot}: ${esc(s.type)}, ${fmt(s.needG * f.qty, 1)} г
+        <select onchange="A(()=>estSpool(${i},${j},this.value))">${s.candidates.map(c => `<option value=${c.id} ${c.id == s.spoolId ? "selected" : ""}>${esc(c.label)} (${fmt(c.remaining, 0)} г)</option>`).join("")}<option value="" ${s.spoolId === "" ? "selected" : ""}>нет в наличии: цена по умолчанию</option></select></div>`).join("")}
+      <td><button onclick="A(()=>estDel(${i}))">Убрать</button></tr>`).join("")}</table>
+    <p class=verdict>Общее время печати: ${hm(total)}</p>
+    <div class=grid style="max-width:520px"><label>Дата старта<input type=date value="${EST.date}" onchange="EST.date=this.value;A(calcEst)"></label>
+    <label>Время старта (шаг 30 мин)<select onchange="EST.time=this.value;A(calcEst)">${HALF.map(t => `<option ${t === EST.time ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
+    <small>Время по часам Pi (${esc(EST.tz)}): в этом поясе заданы тарифные зоны, от старта зависит цена электричества.</small>` : ""}</div>`;
+}
+async function addEst(list) {
+  const errs = [];
+  for (const file of list) {
+    try {
+      const r = await api("/estimate/file", { method: "POST", body: file, headers: { "X-Filename": encodeURIComponent(file.name) } });
+      r.slots.forEach(s => s.spoolId = s.candidates.length ? s.candidates[0].id : "");
+      EST.files.push({ ...r, qty: 1 });
+    } catch (e) { errs.push(file.name + ": " + e.message); }
+  }
+  drawEst();
+  await calcEst();
+  if (errs.length) alert("Не удалось разобрать:\n" + errs.join("\n"));
+}
+const estQty = (i, v) => { EST.files[i].qty = Math.min(999, Math.max(1, Math.floor(Number(v)) || 1)); drawEst(); return calcEst(); };
+const estSpool = (i, j, v) => { EST.files[i].slots[j].spoolId = v === "" ? "" : Number(v); return calcEst(); };
+const estDel = i => { EST.files.splice(i, 1); drawEst(); return calcEst(); };
+async function calcEst() {
+  const box = $("#estres");
+  if (!box) return;
+  if (!EST.files.length) { box.innerHTML = ""; return; }
+  const r = await api("/estimate/calc", { method: "POST", json: { start: EST.date + "T" + EST.time,
+    files: EST.files.map(f => ({ name: f.name, predictionSec: f.predictionSec, qty: f.qty, slots: f.slots.map(s => ({ slot: s.slot, needG: s.needG, spoolId: s.spoolId })) })) } });
+  const m = v => fmt(v) + " " + esc(r.currency);
+  box.innerHTML = `<div class=card><h2>Расчёт</h2>
+    <p>Печать: ${esc(EST.date + " " + EST.time)} → ${esc(r.end.replace("T", " "))} · ${hm(r.totalSec)}</p>
+    <table><tr><th>Пластик<th>Катушка<th>г<th>Цена за кг<th>Стоимость</tr>
+    ${r.lines.map(l => `<tr><td>${esc(l.file)}${l.qty > 1 ? " ×" + l.qty : ""}, слот ${l.slot}<td>${esc(l.spool)}<td>${fmt(l.grams, 1)}<td>${fmt(l.perKg, 0)}<td>${fmt(l.cost)}</tr>`).join("")}
+    <tr><th colspan=2>Пластик итого<td>${fmt(r.grams, 1)}<td><td><b>${m(r.filament)}</b></tr></table>
+    <table style="margin-top:12px">
+    <tr><td>Электричество: ${fmt(r.electricity.kwh)} кВт·ч при ${fmt(r.electricity.watts, 0)} Вт<br><small>${Object.entries(r.electricity.byZone).map(([z, v]) => esc(z) + ": " + fmt(v.kwh) + " кВт·ч → " + fmt(v.cost)).join(" · ")}</small><td>${m(r.electricity.cost)}
+    <tr><td>Амортизация: ${fmt(r.amortPerHour)} за час × ${fmt(r.totalSec / 3600, 2)} ч<td>${m(r.amort)}
+    <tr><th>Себестоимость<td><b>${m(r.cost)}</b>
+    <tr><td>Наценка: ${esc(r.markup.percent)}%${r.markup.fixed ? " + " + fmt(r.markup.fixed) + " фиксированно" : ""}<td>${m(r.markup.amount)}
+    <tr><th style="font-size:17px">Итого для клиента<td style="font-size:17px"><b>${m(r.total)}</b></table>
+    ${r.noTime.length ? `<p class=low>У этих файлов нет расчётного времени, электричество и амортизация по ним не учтены: ${r.noTime.map(esc).join(", ")}</p>` : ""}</div>`;
 }
 
 /* ---------- Состояние ---------- */
