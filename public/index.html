@@ -121,18 +121,24 @@ async function setStatus(id, sel) {
 }
 
 /* ---------- Катушки ---------- */
+let SHOWARCH = false;
 async function spools() {
-  const list = (await api("/spools")).filter(s => !s.archived);
-  SP = list;
+  const all = await api("/spools"), archived = all.filter(s => s.archived);
+  SP = all;
+  const list = all.filter(s => SHOWARCH || !s.archived);
   $("main").innerHTML = `
-  <div class=card><table>
+  <div class=card>
+    <p><label style="display:inline-flex;gap:6px;align-items:center;color:var(--fg)"><input type=checkbox style="width:auto;margin:0" ${SHOWARCH ? "checked" : ""} onchange="SHOWARCH=this.checked;A(spools)"> Показывать архив (${archived.length})</label></p>
+    <table>
     <tr><th>Катушка<th>Остаток<th>Цена<th>Статус<th></tr>
-    ${list.map(s => { const [t, c] = STATUS[s.status]; return `<tr>
+    ${list.map(s => { const [t, c] = s.archived ? ["в архиве", ""] : STATUS[s.status]; return `<tr${s.archived ? ' style="opacity:.75"' : ""}>
       <td><span class=sw style="background:${esc(s.hex || "#999")}"></span>${esc([s.brand, s.type, s.color].join(" ").trim())}
       <td>${fmt(s.remaining_g, 0)} из ${fmt(s.weight_g, 0)} г
       <td>${fmt(s.price, 0)}
       <td><span class="b ${c}">${t}</span>
-      <td><button onclick="A(()=>editSpool(${s.id}))">Изменить</button> <button onclick="A(()=>weigh(${s.id}))">Взвесить</button> <button onclick="A(()=>archive(${s.id}))">В архив</button></tr>`; }).join("") || "<tr><td colspan=5>Катушек нет. Добавьте первую ниже.</tr>"}
+      <td>${s.archived
+        ? `<button onclick="A(()=>copySpool(${s.id}))">Купить снова</button> <button onclick="A(()=>unarchive(${s.id}))">Вернуть</button>`
+        : `<button onclick="A(()=>editSpool(${s.id}))">Изменить</button> <button onclick="A(()=>weigh(${s.id}))">Взвесить</button> <button onclick="A(()=>archive(${s.id}))">В архив</button>`}</tr>`; }).join("") || "<tr><td colspan=5>Катушек нет. Добавьте первую ниже.</tr>"}
   </table></div>
   <div class=card><h2 id=sh>Добавить катушку</h2>
   <form id=sf class=grid onsubmit="event.preventDefault();A(()=>addSpool(event.target))">
@@ -163,6 +169,19 @@ async function addSpool(f) {
   for (const k of ["weight_g", "price", "remaining_g"]) d[k] === "" ? delete d[k] : d[k] = Number(d[k]);
   await api(id ? "/spools/" + id : "/spools", { method: id ? "PUT" : "POST", json: d });
   spools();
+}
+async function unarchive(id) {
+  await api("/spools/" + id, { method: "PUT", json: { archived: 0 } });
+  spools();
+}
+function copySpool(id) { // форма добавления заполняется данными старой катушки, остаток пустой (новая полная)
+  const s = SP.find(s => s.id === id), f = $("#sf");
+  for (const k of ["brand", "type", "color", "hex", "weight_g", "price"]) f.elements[k].value = s[k] || (k === "hex" ? "#888888" : "");
+  f.elements.id.value = "";
+  f.elements.remaining_g.value = "";
+  $("#sh").textContent = "Новая катушка (по образцу «" + [s.brand, s.type, s.color].join(" ").trim() + "»)";
+  $("#sb").textContent = "Добавить";
+  f.scrollIntoView({ behavior: "smooth" });
 }
 async function weigh(id) {
   const g = prompt("Сколько граммов филамента на катушке сейчас (без самой катушки)?");
@@ -229,7 +248,6 @@ let J = [];
 async function jobs() {
   const [list, sp] = await Promise.all([api("/jobs"), api("/spools")]);
   J = list;
-  const act = sp.filter(s => !s.archived);
   const when = t => t ? new Date(t).toLocaleString() : "идёт";
   $("main").innerHTML = `<div class=card><table>
     <tr><th>Задание<th>Время<th>г<th>кВт·ч<th>Себестоимость<th>Цена клиенту<th>Заказ<th>Катушки</tr>
@@ -238,7 +256,7 @@ async function jobs() {
       <td>${when(j.started_at)}<br><small>${j.ended_at ? fmt((j.ended_at - j.started_at - j.pause_ms) / 60000, 0) + " мин" + (j.pause_ms ? ", пауза " + fmt(j.pause_ms / 60000, 0) : "") : ""}</small>
       <td>${fmt(j.grams, 1)}<td>${fmt(j.kwh)}<td>${fmt(j.total_cost)}<td>${fmt(j.price)}
       <td><a href="#" onclick="A(()=>order(${j.id}));return false">${esc(j.order_id) || "указать"}</a>
-      <td>${j.spools.map(r => `${r.slot}: <select onchange="A(()=>setSpool(${j.id},${r.slot},this.value))"><option value="">не выбрана</option>${act.map(s => `<option value=${s.id} ${s.id === r.spool_id ? "selected" : ""}>${esc([s.brand, s.type, s.color].join(" ").trim())}</option>`).join("")}</select>`).join("<br>") || (j.ended_at ? `<button onclick="A(()=>refile(${j.id}))">Найти файл</button>` : "")}</tr>`).join("") || "<tr><td>Заданий пока нет</tr>"}
+      <td>${j.spools.map(r => `${r.slot}: <select onchange="A(()=>setSpool(${j.id},${r.slot},this.value))"><option value="">не выбрана</option>${sp.filter(s => !s.archived || s.id === r.spool_id).map(s => `<option value=${s.id} ${s.id === r.spool_id ? "selected" : ""}>${esc([s.brand, s.type, s.color].join(" ").trim())}${s.archived ? " (архив)" : ""}</option>`).join("")}</select>`).join("<br>") || (j.ended_at ? `<button onclick="A(()=>refile(${j.id}))">Найти файл</button>` : "")}</tr>`).join("") || "<tr><td>Заданий пока нет</tr>"}
   </table></div>`;
 }
 async function refile(id) {
